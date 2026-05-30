@@ -571,16 +571,34 @@ fn run_selfhost<I: Iterator<Item = String>>(mut args: I) -> LangResult<()> {
     // Repo root is the directory containing `compiler/src/main.mom`.
     let exe = std::env::current_exe()
         .map_err(|err| Diagnostic::at_start(format!("cannot resolve current executable: {err}")))?;
+    // Explicit override (also used by `mom build`): MOM_RUNTIME_DIR points at
+    // the directory holding runtime.c, i.e. the `compiler/` dir. Its parent is
+    // the repo root that contains `compiler/src/main.mom`.
+    let from_env: Option<PathBuf> = std::env::var_os("MOM_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+        .filter(|root| root.join("compiler/src/main.mom").exists());
     let from_exe: Option<PathBuf> = exe
         .ancestors()
         .find(|p| p.join("compiler/src/main.mom").exists())
         .map(|p| p.to_path_buf());
+    // Installed layout: <prefix>/bin/mom with sources under
+    // <prefix>/lib/mom/compiler[/compiler]. The `compiler/compiler` variant
+    // tolerates the extra nesting fpm currently produces.
+    let from_install: Option<PathBuf> = exe.parent().and_then(Path::parent).and_then(|prefix| {
+        ["lib/mom/compiler", "lib/mom/compiler/compiler"]
+            .into_iter()
+            .map(|sub| prefix.join(sub))
+            .find(|root| root.join("compiler/src/main.mom").exists())
+    });
     let from_cwd: Option<PathBuf> = std::env::current_dir().ok().and_then(|cwd| {
         cwd.ancestors()
             .find(|p| p.join("compiler/src/main.mom").exists())
             .map(|p| p.to_path_buf())
     });
-    let repo_root = from_exe
+    let repo_root = from_env
+        .or(from_exe)
+        .or(from_install)
         .or(from_cwd)
         .or_else(|| std::env::current_dir().ok())
         .unwrap_or_else(|| PathBuf::from("."));
@@ -601,9 +619,22 @@ fn run_selfhost<I: Iterator<Item = String>>(mut args: I) -> LangResult<()> {
         )));
     }
 
-    let work_dir = repo_root.join("target/selfhost");
-    fs::create_dir_all(&work_dir)
-        .map_err(|err| Diagnostic::at_start(format!("cannot create work dir: {err}")))?;
+    // Prefer <repo_root>/target/selfhost in a writable checkout; fall back to
+    // a temp dir when the runtime lives in a read-only install prefix
+    // (e.g. /usr/lib/mom/compiler).
+    let work_dir = {
+        let preferred = repo_root.join("target/selfhost");
+        match fs::create_dir_all(&preferred) {
+            Ok(()) => preferred,
+            Err(_) => {
+                let tmp = std::env::temp_dir().join("mom-selfhost");
+                fs::create_dir_all(&tmp).map_err(|err| {
+                    Diagnostic::at_start(format!("cannot create work dir: {err}"))
+                })?;
+                tmp
+            }
+        }
+    };
 
     let stem = source_path
         .file_stem()

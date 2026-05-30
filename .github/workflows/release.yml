@@ -239,8 +239,8 @@ jobs:
             --depends "gcc" \
             --package "mom-${{ matrix.arch }}.deb" \
             "${BINARY}=/usr/bin/mom" \
-            "${COMPILER_DIR}=/usr/lib/mom/compiler" \
-            "${STD_DIR}=/usr/lib/mom/std"
+            "${COMPILER_DIR}/=/usr/lib/mom/compiler/" \
+            "${STD_DIR}/=/usr/lib/mom/std/"
 
           sha256sum "mom-${{ matrix.arch }}.deb" >> checksums.txt
           echo "Built mom-${{ matrix.arch }}.deb"
@@ -266,8 +266,8 @@ jobs:
             --depends "gcc" \
             --package "mom-${{ matrix.arch }}.rpm" \
             "${BINARY}=/usr/bin/mom" \
-            "${COMPILER_DIR}=/usr/lib/mom/compiler" \
-            "${STD_DIR}=/usr/lib/mom/std"
+            "${COMPILER_DIR}/=/usr/lib/mom/compiler/" \
+            "${STD_DIR}/=/usr/lib/mom/std/"
 
           sha256sum "mom-${{ matrix.arch }}.rpm" >> checksums.txt
           echo "Built mom-${{ matrix.arch }}.rpm"

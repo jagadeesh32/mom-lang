@@ -51,8 +51,19 @@ Phases 0–3 are shipped. Phases 4–8 are the active roadmap.
 | Build cache keyed on compiler identity | Stale cache impossible after compiler rebuild |
 | `mom build`, `mom build-run`, `mom emit-c` | 13 native-build tests pass |
 | Release CI matrix | Packages for `.deb`, `.rpm`, `.tar.gz`, `.zip` |
+| Runtime locatable from installed binary | Resolved exe-relative + `MOM_RUNTIME_DIR`; 6 layout regression tests in `src/build.rs` |
 
 **Performance target:** `fib(40)` native ≤ 2× GCC `-O2` time.
+
+> **0.3.1 fix (post-0.3.0):** The shipped `.deb`/`.rpm`/`.tar.gz` could not
+> locate `runtime.c` on an installed machine — resolution consulted only the
+> cwd's `compiler/` dir and a CI path baked in at compile time via
+> `CARGO_MANIFEST_DIR`. Fixed by resolving the runtime relative to the
+> installed executable (with a `MOM_RUNTIME_DIR` override) in both `mom build`
+> (`src/build.rs`) and `mom selfhost` (`src/main.rs`), cleaning up the fpm
+> double-nesting in `release.yml`, and adding install-layout regression tests
+> so the "runs on every OS" / packaging deliverables above can't silently
+> regress again. Ship as **v0.3.1** before further Phase 3.1 work.
 
 ---
 

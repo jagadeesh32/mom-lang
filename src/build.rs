@@ -248,21 +248,87 @@ fn detect_project_root(source_path: &Path) -> PathBuf {
 }
 
 fn locate_runtime_dir(project_root: &Path) -> LangResult<PathBuf> {
+    let env_override = env::var_os("MOM_RUNTIME_DIR").map(PathBuf::from);
+    let exe = env::current_exe().ok();
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    resolve_runtime_dir(
+        env_override.as_deref(),
+        exe.as_deref(),
+        project_root,
+        &manifest,
+        |p| p.join("runtime.c").exists(),
+    )
+    .ok_or_else(|| {
+        Diagnostic::at_start(format!(
+            "could not locate mom runtime; set MOM_RUNTIME_DIR to the directory \
+             containing runtime.c, or reinstall mom. searched exe-relative paths, \
+             '{}', and '{}'",
+            project_root.join("compiler").display(),
+            manifest.join("compiler").display()
+        ))
+    })
+}
+
+/// Pure resolution logic for the runtime directory, factored out so it can be
+/// unit-tested with synthetic layouts (the real dev-mode `CARGO_MANIFEST_DIR`
+/// path would otherwise always satisfy the lookup and mask install-relative
+/// regressions). `has_runtime` reports whether a candidate dir contains
+/// `runtime.c` — injected so tests don't touch the filesystem.
+///
+/// Search order (first hit wins):
+///   0. `$MOM_RUNTIME_DIR` override — packaging hooks, unusual layouts.
+///   1. Exe-relative install paths, independent of the user's cwd. Covers
+///      .deb/.rpm/tar.gz on every OS. The `compiler/compiler` variants
+///      tolerate the extra nesting fpm currently produces.
+///   2. Dev mode: `<project_root>/compiler` (cargo run from a checkout).
+///   3. Dev mode: `<CARGO_MANIFEST_DIR>/compiler` (compile-time path).
+fn resolve_runtime_dir(
+    env_override: Option<&Path>,
+    exe: Option<&Path>,
+    project_root: &Path,
+    manifest: &Path,
+    has_runtime: impl Fn(&Path) -> bool,
+) -> Option<PathBuf> {
+    // 0. Explicit override.
+    if let Some(dir) = env_override {
+        if has_runtime(dir) {
+            return Some(dir.to_path_buf());
+        }
+    }
+
+    // 1. Relative to the installed executable.
+    if let Some(bin_dir) = exe.and_then(Path::parent) {
+        // <prefix>/bin/mom → <prefix>/lib/mom/compiler[/compiler]
+        if let Some(prefix) = bin_dir.parent() {
+            for sub in ["lib/mom/compiler", "lib/mom/compiler/compiler"] {
+                let p = prefix.join(sub);
+                if has_runtime(&p) {
+                    return Some(p);
+                }
+            }
+        }
+        // tar.gz layout: compiler/ sits next to the binary.
+        for sub in ["compiler", "compiler/compiler"] {
+            let p = bin_dir.join(sub);
+            if has_runtime(&p) {
+                return Some(p);
+            }
+        }
+    }
+
+    // 2. Dev mode: project root.
     let candidate = project_root.join("compiler");
-    if candidate.join("runtime.c").exists() {
-        return Ok(candidate);
+    if has_runtime(&candidate) {
+        return Some(candidate);
     }
-    // Fall back to a sibling of the Cargo manifest (works for cargo run).
-    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+
+    // 3. Dev mode: sibling of the Cargo manifest.
     let fallback = manifest.join("compiler");
-    if fallback.join("runtime.c").exists() {
-        return Ok(fallback);
+    if has_runtime(&fallback) {
+        return Some(fallback);
     }
-    Err(Diagnostic::at_start(format!(
-        "could not locate mom runtime; searched '{}' and '{}'",
-        candidate.display(),
-        fallback.display()
-    )))
+
+    None
 }
 
 /* ------------------------------------------------------------------ */
@@ -319,5 +385,94 @@ mod tests {
         // Whatever strategy is used, calling it twice in one process must
         // yield the same value (same binary on disk).
         assert_eq!(compiler_identity(), compiler_identity());
+    }
+
+    // ---- runtime directory resolution -----------------------------------
+    //
+    // These guard the bug where a released binary could not find its runtime
+    // on an installed machine: resolution consulted only the cwd's compiler/
+    // dir and a CI path baked in at compile time via CARGO_MANIFEST_DIR.
+    // The `has_runtime` predicate is injected, and the dev-mode anchors
+    // (project_root, manifest) point at dirs the predicate rejects, so a
+    // passing test really proves install-relative resolution — the real
+    // CARGO_MANIFEST_DIR can't mask it.
+
+    // Dev anchors that never contain a runtime, so only the path under test
+    // can satisfy resolution.
+    fn dead_dev_anchors() -> (PathBuf, PathBuf) {
+        (
+            PathBuf::from("/nonexistent/project-root"),
+            PathBuf::from("/nonexistent/manifest"),
+        )
+    }
+
+    #[test]
+    fn resolves_from_deb_nested_install_layout() {
+        // .deb installs <prefix>/bin/mom with the runtime one level deeper
+        // than expected: <prefix>/lib/mom/compiler/compiler/runtime.c.
+        let exe = PathBuf::from("/usr/bin/mom");
+        let want = PathBuf::from("/usr/lib/mom/compiler/compiler");
+        let (root, manifest) = dead_dev_anchors();
+        let got = resolve_runtime_dir(None, Some(&exe), &root, &manifest, |p| p == want);
+        assert_eq!(got.as_deref(), Some(want.as_path()));
+    }
+
+    #[test]
+    fn resolves_from_flat_install_layout() {
+        // The fixed packaging installs flat: <prefix>/lib/mom/compiler/runtime.c.
+        let exe = PathBuf::from("/usr/bin/mom");
+        let want = PathBuf::from("/usr/lib/mom/compiler");
+        let (root, manifest) = dead_dev_anchors();
+        let got = resolve_runtime_dir(None, Some(&exe), &root, &manifest, |p| p == want);
+        assert_eq!(got.as_deref(), Some(want.as_path()));
+    }
+
+    #[test]
+    fn resolves_from_tarball_layout_next_to_exe() {
+        // tar.gz/zip: compiler/ sits beside the binary.
+        let exe = PathBuf::from("/opt/mom-0.3.1/mom");
+        let want = PathBuf::from("/opt/mom-0.3.1/compiler");
+        let (root, manifest) = dead_dev_anchors();
+        let got = resolve_runtime_dir(None, Some(&exe), &root, &manifest, |p| p == want);
+        assert_eq!(got.as_deref(), Some(want.as_path()));
+    }
+
+    #[test]
+    fn env_override_wins_over_everything() {
+        let over = PathBuf::from("/custom/runtime");
+        let exe = PathBuf::from("/usr/bin/mom");
+        let (root, manifest) = dead_dev_anchors();
+        // Predicate would also accept the install path, but the override
+        // must take precedence.
+        let got = resolve_runtime_dir(
+            Some(&over),
+            Some(&exe),
+            &root,
+            &manifest,
+            |p| p == over || p == Path::new("/usr/lib/mom/compiler"),
+        );
+        assert_eq!(got.as_deref(), Some(over.as_path()));
+    }
+
+    #[test]
+    fn dev_mode_still_resolves_from_project_root() {
+        // cargo run from a checkout: no exe-relative or env hit; the project
+        // root's compiler/ must still win.
+        let exe = PathBuf::from("/tmp/whatever/target/debug/mom");
+        let root = PathBuf::from("/home/dev/lang");
+        let manifest = PathBuf::from("/home/dev/lang");
+        let want = root.join("compiler");
+        let got = resolve_runtime_dir(None, Some(&exe), &root, &manifest, |p| p == want);
+        assert_eq!(got.as_deref(), Some(want.as_path()));
+    }
+
+    #[test]
+    fn missing_runtime_everywhere_is_none() {
+        // No layout matches → None, which the caller turns into the
+        // actionable "set MOM_RUNTIME_DIR / reinstall" diagnostic.
+        let exe = PathBuf::from("/usr/bin/mom");
+        let (root, manifest) = dead_dev_anchors();
+        let got = resolve_runtime_dir(None, Some(&exe), &root, &manifest, |_| false);
+        assert_eq!(got, None);
     }
 }
